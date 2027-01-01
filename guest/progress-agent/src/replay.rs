@@ -50,16 +50,39 @@ fn watch(exe: &Path) -> io::Result<File> {
     }
 }
 
-/// The title whose Linux version's archive a master replayer was given:
-/// ".../shadercache/<appid>/fozpipelinesv6/steam_pipeline_cache.foz", and that directory.
-fn linux_archive(cmdline: &[u8]) -> Option<(u32, PathBuf)> {
+/// Steam passes the input archives before --master-process. Do not treat
+/// whitelist/output options as inputs, or stop a mixed or unknown job.
+fn archives(cmdline: &[u8]) -> Option<(u32, PathBuf, bool)> {
     let args: Vec<&[u8]> = cmdline.split(|&b| b == 0).collect();
-    if !args.contains(&b"--master-process".as_slice()) {
+    let end = args.iter().position(|a| *a == b"--master-process")?;
+    if end < 2 || args.iter().any(|a| *a == b"--slave-process")
+        || args[end..].iter().any(|a| a.ends_with(b".foz")) {
         return None;
     }
-    let dir = Path::new(std::str::from_utf8(args.get(1)?).ok()?.strip_suffix("/steam_pipeline_cache.foz")?);
-    let appid = dir.strip_prefix(dir.parent()?.parent()?).ok()?.to_str()?.strip_suffix("/fozpipelinesv6")?;
-    Some((appid.parse().ok()?, dir.to_path_buf()))
+    let mut root = None;
+    let mut linux = false;
+    let mut bucket = false;
+    for arg in &args[1..end] {
+        let file = Path::new(std::str::from_utf8(arg).ok()?);
+        let mut dir = file.parent()?;
+        if !file.is_absolute() || !matches!(file.file_name()?.to_str()?,
+            "steamapp_pipeline_cache.foz" | "steam_pipeline_cache.foz") {
+            return None;
+        }
+        if dir.file_name()?.to_str()?.starts_with("steamapprun_pipeline_cache.") {
+            bucket = true;
+            dir = dir.parent()?;
+        } else if file.ends_with("steam_pipeline_cache.foz") {
+            linux = true;
+        }
+        if !dir.ends_with("fozpipelinesv6") || !dir.parent()?.parent()?.ends_with("shadercache")
+            || root.replace(dir).is_some_and(|prev| prev != dir) {
+            return None;
+        }
+    }
+    let dir = root?;
+    let appid = dir.parent()?.file_name()?.to_str()?.parse::<u32>().ok()?;
+    (appid != 0 && !(linux && bucket)).then(|| (appid, dir.to_path_buf(), linux))
 }
 
 /// Steam starts the title with Proton: it is mapped to a tool other than a Linux runtime, and the
@@ -73,12 +96,39 @@ fn runs_with_proton(config: &str, appid: u32, dir: &Path) -> bool {
     }))
 }
 
-fn useless(pid: &str) -> bool {
-    let Some((appid, dir)) = fs::read(format!("/proc/{pid}/cmdline")).ok().and_then(|c| linux_archive(&c)) else {
-        return false;
+fn direct_gptk(steam: &Path, boot: &str) -> bool {
+    let tool = steam.join("compatibilitytools.d/steamac-d3dmetal-test/tool");
+    !boot.trim().is_empty() && tool.join("run").is_file() && matches!(tool.join("driver").try_exists(), Ok(false))
+        && fs::read_to_string(tool.join(".steamac-d3dmetal-ready")).is_ok_and(|id| id.trim() == boot.trim())
+}
+
+// A DXMT mapping does not promise D3D11: the game may choose Vulkan or
+// VKD3D. Defer speculative replay until the running game's API is known.
+fn staged_dxmt(steam: &Path, name: &str, cmdline: &str) -> bool {
+    let (dir, bridge) = match name {
+        "steamac_dxmt_arm64ec" => ("steamac-dxmt-arm64ec", "dxmt/aarch64-unix/winemetal.so"),
+        "steamac_dxmt_x86_64" => ("steamac-dxmt-x86-64", "files/lib/wine/x86_64-unix/winemetal.so"),
+        _ => return false,
     };
-    fs::read_to_string(crate::appname::steam_root().join("config/config.vdf"))
-        .is_ok_and(|config| runs_with_proton(&config, appid, &dir))
+    let tool = steam.join("compatibilitytools.d").join(dir).join("tool");
+    cmdline.split_ascii_whitespace().any(|s| s == "steamac.gfx=dxmt")
+        && ["run", "proton", "files/lib/wine/.steamac-dxmt", bridge].iter().all(|p| tool.join(p).is_file())
+}
+
+fn skip_reason(pid: &str) -> Option<&'static str> {
+    let (appid, dir, linux) = archives(&fs::read(format!("/proc/{pid}/cmdline")).ok()?)?;
+    let steam = crate::appname::steam_root();
+    let config = fs::read_to_string(steam.join("config/config.vdf")).ok()?;
+    let name = crate::appname::compat_tool(&config, appid)?;
+    if name == "steamac_d3dmetal_test"
+        && fs::read_to_string("/proc/sys/kernel/random/boot_id").is_ok_and(|id| direct_gptk(&steam, &id)) {
+        return Some("direct GPTK");
+    }
+    if name.starts_with("steamac_dxmt_")
+        && fs::read_to_string("/proc/cmdline").is_ok_and(|cmd| staged_dxmt(&steam, &name, &cmd)) {
+        return Some("DXMT: defer until Vulkan is in use");
+    }
+    (linux && runs_with_proton(&config, appid, &dir)).then_some("Linux archive for Proton")
 }
 
 fn move_replayers(unit: &Path, exe: &Path) -> io::Result<()> {
@@ -87,8 +137,8 @@ fn move_replayers(unit: &Path, exe: &Path) -> io::Result<()> {
         if !fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|path| path == exe) {
             continue;
         }
-        if useless(pid) {
-            eprintln!("fx-progress: ending Steam's replay of a Linux version's shaders for a Proton game");
+        if let Some(reason) = skip_reason(pid) {
+            eprintln!("fx-progress: ending Steam's Vulkan replay ({reason})");
             if let Ok(pid) = pid.parse() {
                 unsafe { libc::kill(pid, libc::SIGTERM) };
             }
@@ -146,11 +196,55 @@ mod tests {
     fn the_archive_of_a_linux_version_is_recognized() {
         let dir = "/home/steamos/.local/share/Steam/steamapps/shadercache/284160/fozpipelinesv6";
         let archive = format!("{dir}/steam_pipeline_cache.foz");
-        assert_eq!(linux_archive(&cmdline(&archive, "--master-process")), Some((284160, PathBuf::from(dir))));
-        assert_eq!(linux_archive(&cmdline(&archive, "--slave-process")), None);
+        assert_eq!(archives(&cmdline(&archive, "--master-process")), Some((284160, PathBuf::from(dir), true)));
+        assert_eq!(archives(&cmdline(&archive, "--slave-process")), None);
         let own = format!("{dir}/steamapprun_pipeline_cache.eb3c3503f5dca012/steam_pipeline_cache.foz");
-        assert_eq!(linux_archive(&cmdline(&own, "--master-process")), None);
-        assert_eq!(linux_archive(b""), None);
+        assert_eq!(archives(&cmdline(&own, "--master-process")), Some((284160, PathBuf::from(dir), false)));
+        assert_eq!(archives(b""), None);
+        let local = format!("{dir}/steamapp_pipeline_cache.foz");
+        for pair in [format!("{local}\0{archive}"), format!("{archive}\0{local}")] {
+            assert_eq!(archives(&cmdline(&pair, "--master-process")), Some((284160, PathBuf::from(dir), true)));
+        }
+        assert!(archives(&cmdline(&format!("{archive}\0{own}"), "--master-process")).is_none());
+        for other in [archive.replace("284160", "570"), format!("{dir}/unknown.foz")] {
+            assert!(archives(&cmdline(&format!("{archive}\0{other}"), "--master-process")).is_none());
+        }
+    }
+
+    #[test]
+    fn dxmt_requires_a_ready_tool_and_an_authorized_boot() {
+        let root = std::env::temp_dir().join(format!("fx-dxmt-replay-{}", std::process::id()));
+        for (name, dir, bridge) in [
+            ("steamac_dxmt_arm64ec", "steamac-dxmt-arm64ec", "dxmt/aarch64-unix/winemetal.so"),
+            ("steamac_dxmt_x86_64", "steamac-dxmt-x86-64", "files/lib/wine/x86_64-unix/winemetal.so"),
+        ] {
+            let tool = root.join("compatibilitytools.d").join(dir).join("tool");
+            let boot = "quiet steamac.gfx=dxmt";
+            for path in ["run", "proton", "files/lib/wine/.steamac-dxmt", bridge] {
+                assert!(!staged_dxmt(&root, name, boot));
+                fs::create_dir_all(tool.join(path).parent().unwrap()).unwrap();
+                fs::write(tool.join(path), "").unwrap();
+            }
+            assert!(staged_dxmt(&root, name, boot));
+            assert!(!staged_dxmt(&root, name, "steamac.gfx=vulkan"));
+            assert!(!staged_dxmt(&root, "proton-stable", boot));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn only_a_current_direct_tool_can_skip_proton_archives() {
+        let root = std::env::temp_dir().join(format!("fx-direct-{}", std::process::id()));
+        let tool = root.join("compatibilitytools.d/steamac-d3dmetal-test/tool");
+        fs::create_dir_all(&tool).unwrap();
+        fs::write(tool.join("run"), "").unwrap();
+        assert!(!direct_gptk(&root, "boot"));
+        fs::write(tool.join(".steamac-d3dmetal-ready"), "boot\n").unwrap();
+        assert!(!direct_gptk(&root, "old"));
+        assert!(direct_gptk(&root, "boot"));
+        fs::create_dir(tool.join("driver")).unwrap();
+        assert!(!direct_gptk(&root, "boot"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
